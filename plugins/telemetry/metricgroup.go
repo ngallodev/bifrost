@@ -114,6 +114,62 @@ func hashLabelValues(seed maphash.Seed, head, tail []string) uint64 {
 	return h.Sum64()
 }
 
+// deleteRecords removes every record whose value for the per-key label is value, with all of its
+// series, and returns how many it removed. A group without that per-key label removes nothing.
+//
+// It scans every record, one shard at a time under that shard's write lock, comparing only the
+// packed per-key values up to the label. There is no index: one would add a pointer and a map
+// entry to every record, and a delete is a rare admin action. A writer that already holds the
+// record's slots keeps writing into the removed record, which no scrape reaches any more; a
+// writer that looks the labels up afterwards creates a new record, which the caller must delete
+// again (see virtualKeyMetricLabels).
+func (g *metricGroup) deleteRecords(label, value string) int {
+	at := -1
+	for k, i := range g.perKey {
+		if g.labels[i] == label {
+			at = k
+		}
+	}
+	if at < 0 {
+		return 0
+	}
+	removed := 0
+	for i := range g.shards {
+		shard := &g.shards[i]
+		shard.mu.Lock()
+		for h, first := range shard.records {
+			var kept *groupRecord
+			var tail *groupRecord
+			for rec := first; rec != nil; rec = rec.next {
+				packed, v := rec.perKey, ""
+				for range at + 1 {
+					v, packed = nextValue(packed)
+				}
+				if v == value {
+					removed++
+					continue
+				}
+				if tail == nil {
+					kept = rec
+				} else {
+					tail.next = rec
+				}
+				tail = rec
+			}
+			if tail != nil {
+				tail.next = nil
+			}
+			if kept == nil {
+				delete(shard.records, h)
+			} else {
+				shard.records[h] = kept
+			}
+		}
+		shard.mu.Unlock()
+	}
+	return removed
+}
+
 // groupCounter is a counter of a group.
 type groupCounter struct{ m *groupMetric }
 
