@@ -373755,6 +373755,231 @@
           }
         }
       ]
+    },
+    {
+      "name": "428. Prometheus series follow virtual key deletion (virtual key metric lifecycle) [SERIAL]",
+      "description": "With virtual_key_labels_enabled on, a virtual key's request series are labelled by its ID. The folder reads the stored telemetry setting and turns the labels on through the plugins API, sends a Chat request under a temporary virtual key, waits for that key's series to appear on /metrics, deletes the key and asserts /metrics no longer contains its ID; the last case writes the stored setting back. Red before the change: the deleted key's series stayed on /metrics until the process restarted. The Go-level pins are TestVirtualKeyMetricLifecycle, TestVirtualKeyMetricRemovalDuringObservation, TestVirtualKeyMetricSeriesTrackActiveKeys and TestVirtualKeyMetricRemovedWithGovernanceKey.",
+      "item": [
+        {
+          "name": "428.1 setup: turn virtual_key_labels_enabled on, so the series are labelled by virtual key (virtual key metric lifecycle)",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var managementToken = pm.environment.get('managementApiKey') || pm.collectionVariables.get('managementApiKey');",
+                  "var mgmtHeaders = {'Content-Type': 'application/json'};",
+                  "if (managementToken) { mgmtHeaders.Authorization = 'Bearer ' + managementToken; }",
+                  "if (managementToken) { pm.request.headers.upsert({key: 'Authorization', value: 'Bearer ' + managementToken}); }",
+                  "pm.collectionVariables.unset('vkMetricLifecycleRestoreBody');",
+                  "// Read the stored row first so the last case can put it back. No row means the defaults: enabled, labels off.",
+                  "pm.sendRequest({ url: pm.variables.replaceIn('{{baseUrl}}') + '/api/plugins/telemetry', method: 'GET', header: mgmtHeaders }, function (err, res) {",
+                  "  if (err || (res.code !== 200 && res.code !== 404)) { return; }",
+                  "  var row = res.code === 200 ? (res.json() || {}) : {};",
+                  "  var restore = { enabled: res.code === 200 ? row.enabled === true : true, config: { virtual_key_labels_enabled: (row.config || {}).virtual_key_labels_enabled === true } };",
+                  "  pm.collectionVariables.set('vkMetricLifecycleRestoreBody', JSON.stringify(restore));",
+                  "});"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('the stored telemetry row was read before it was changed', function () {",
+                  "  pm.expect(pm.collectionVariables.get('vkMetricLifecycleRestoreBody'), 'GET /api/plugins/telemetry answered neither 200 nor 404, so the last case cannot restore the setting').to.be.a('string').and.not.empty;",
+                  "});",
+                  "pm.test('PUT /api/plugins/telemetry answers 200 and stores virtual_key_labels_enabled true', function () {",
+                  "  pm.expect(pm.response.code, 'status: ' + pm.response.text()).to.eql(200);",
+                  "  pm.expect((((pm.response.json() || {}).plugin || {}).config || {}).virtual_key_labels_enabled, pm.response.text()).to.eql(true);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/plugins/telemetry",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "plugins",
+                "telemetry"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"enabled\": true,\n  \"config\": {\n    \"virtual_key_labels_enabled\": true\n  }\n}"
+            }
+          }
+        },
+        {
+          "name": "428.2 OpenAI gpt-4o-mini virtual key metric lifecycle - #10710",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var base = pm.variables.get('baseUrl');",
+                  "var model = 'gpt-4o-mini';",
+                  "var keyPath = '/api/governance/virtual-keys';",
+                  "var managementToken = pm.environment.get('managementApiKey') || pm.collectionVariables.get('managementApiKey');",
+                  "",
+                  "function call(method, path, body, header, done) {",
+                  "  var req = {url: base + path, method: method, header: header || {}};",
+                  "  if (!header && managementToken) { req.header.Authorization = 'Bearer ' + managementToken; }",
+                  "  if (body) {",
+                  "    req.header['Content-Type'] = 'application/json';",
+                  "    req.body = {mode: 'raw', raw: JSON.stringify(body)};",
+                  "  }",
+                  "  pm.sendRequest(req, function (err, res) {",
+                  "    pm.test(method + ' ' + path + ' succeeds', function () {",
+                  "      pm.expect(err ? String(err) : null).to.equal(null);",
+                  "      pm.expect(res.code, res.code === 200 ? '' : res.text()).to.equal(200);",
+                  "    });",
+                  "    done(!err && res.code === 200 ? res : null);",
+                  "  });",
+                  "}",
+                  "",
+                  "pm.test('gateway is healthy', function () {",
+                  "  pm.expect(pm.response.code, pm.response.text()).to.equal(200);",
+                  "});",
+                  "if (pm.response.code !== 200) { return; }",
+                  "",
+                  "call('POST', keyPath, {",
+                  "  name: 'harness-metric-lifecycle-' + pm.variables.replaceIn('{{$guid}}'),",
+                  "  provider_configs: [{provider: 'openai', weight: 1, allowed_models: [model], key_ids: ['*']}]",
+                  "}, null, function (res) {",
+                  "  if (!res) { return; }",
+                  "  var key = res.json().virtual_key || {};",
+                  "  var value = typeof key.value === 'string' ? key.value : (key.value || {}).value;",
+                  "  pm.test('temporary key has an ID and a credential', function () {",
+                  "    pm.expect(key.id).to.be.a('string').and.not.empty;",
+                  "    pm.expect(Boolean(value)).to.equal(true);",
+                  "  });",
+                  "  if (!key.id) { return; }",
+                  "",
+                  "  var keyLabel = 'virtual_key_id=\"' + key.id + '\"';",
+                  "  function hasKey(text) {",
+                  "    return text.split('\\n').some(function (line) {",
+                  "      return line.indexOf('bifrost_') === 0 && line.indexOf(keyLabel) !== -1;",
+                  "    });",
+                  "  }",
+                  "  function removeAndCheck() {",
+                  "    call('DELETE', keyPath + '/' + key.id, null, null, function (deleted) {",
+                  "      if (!deleted) { return; }",
+                  "      call('GET', '/metrics', null, null, function (metrics) {",
+                  "        if (!metrics) { return; }",
+                  "        pm.test('deleted key has no Prometheus series', function () {",
+                  "          pm.expect(hasKey(metrics.text()), 'scrape still contains ' + keyLabel).to.equal(false);",
+                  "        });",
+                  "      });",
+                  "    });",
+                  "  }",
+                  "  function poll(attempt) {",
+                  "    call('GET', '/metrics', null, null, function (metrics) {",
+                  "      if (!metrics) { removeAndCheck(); return; }",
+                  "      var observed = hasKey(metrics.text());",
+                  "      if (!observed && attempt < 10) { setTimeout(function () { poll(attempt + 1); }, 100); return; }",
+                  "      pm.test('completed request produced a series for this key', function () {",
+                  "        pm.expect(observed).to.equal(true);",
+                  "      });",
+                  "      removeAndCheck();",
+                  "    });",
+                  "  }",
+                  "  if (!value) { removeAndCheck(); return; }",
+                  "  call('POST', '/v1/chat/completions', {",
+                  "    model: 'openai/' + model,",
+                  "    messages: [{role: 'user', content: 'Say ok.'}],",
+                  "    max_tokens: 5",
+                  "  }, {'x-bf-vk': value}, function (completion) {",
+                  "    if (!completion) { removeAndCheck(); return; }",
+                  "    poll(1);",
+                  "  });",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": "{{baseUrl}}/health"
+          },
+          "response": []
+        },
+        {
+          "name": "428.3 cleanup: put back the virtual_key_labels_enabled setting the gateway had (virtual key metric lifecycle)",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var managementToken = pm.environment.get('managementApiKey') || pm.collectionVariables.get('managementApiKey');",
+                  "if (managementToken) { pm.request.headers.upsert({key: 'Authorization', value: 'Bearer ' + managementToken}); }",
+                  "// Send the stored setting, not the placeholder body. Without it nothing was changed, so skip.",
+                  "var restore = pm.collectionVariables.get('vkMetricLifecycleRestoreBody');",
+                  "if (!restore) { pm.execution.skipRequest(); } else { pm.request.body.raw = restore; }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var want = JSON.parse(pm.collectionVariables.get('vkMetricLifecycleRestoreBody') || 'null');",
+                  "pm.test('the previous setting is stored again', function () {",
+                  "  pm.expect(want, 'the setting was never read, so it was never changed').to.be.an('object');",
+                  "  pm.expect(pm.response.code, 'status: ' + pm.response.text()).to.eql(200);",
+                  "  var plugin = (pm.response.json() || {}).plugin || {};",
+                  "  pm.expect(plugin.enabled, pm.response.text()).to.eql(want.enabled);",
+                  "  pm.expect((plugin.config || {}).virtual_key_labels_enabled, JSON.stringify(plugin.config)).to.eql(want.config.virtual_key_labels_enabled);",
+                  "});",
+                  "pm.collectionVariables.unset('vkMetricLifecycleRestoreBody');"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/plugins/telemetry",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "plugins",
+                "telemetry"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"enabled\": true,\n  \"config\": {\n    \"virtual_key_labels_enabled\": false\n  }\n}"
+            }
+          }
+        }
+      ]
     }
   ]
 }
